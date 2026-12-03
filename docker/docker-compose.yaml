@@ -11,4 +11,5 @@ services:
       - "3001:80"
     restart: unless-stopped
     environment:
-      - CONLUZ_API_URL=http://localhost:8443
+      # Substituted in the served files when the container starts (see docker/env.sh).
+      - CONLUZ_API_URL=${CONLUZ_API_URL:-http://localhost:8443}

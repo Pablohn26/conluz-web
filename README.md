@@ -149,18 +149,45 @@ The root `Makefile` wraps these scripts and the test commands; `make help` lists
 
 ## 🐳 Docker Deployment
 
+The image is the same for every environment: it is an nginx serving the compiled SPA, and the URL it
+calls for the API is **substituted when the container starts**, not when it is built.
+
+### Configuration, and when it takes effect
+
+| Variable | When it is read | What it does |
+|---|---|---|
+| `CONLUZ_API_URL` | **Container start** | The API the browser calls. The bundle carries the literal string `CONLUZ_API_URL` and `docker/env.sh` replaces it in the served files on every start |
+| `CONLUZ_APP_VERSION` | Build time (`--build-arg APP_VERSION`) | The version shown at the bottom of the side menu and in the image labels. It is inlined by Vite: setting it on a running container changes nothing |
+| `CONLUZ_SHELLY_ENABLED` | Build time (`--build-arg CONLUZ_SHELLY_ENABLED=true`) | Enables the Shelly integration in the UI. Off unless the image is built with it |
+
+Changing `CONLUZ_API_URL` therefore needs a `docker compose up -d --force-recreate conluzweb` and not a
+rebuild. Confirm the substitution after deploying: the served bundle must contain the API's host name
+and **no** `CONLUZ_API_URL` literal left.
+
+```bash
+curl -s https://app.example.com/ | grep -o '/assets/index-[^"]*\.js' | head -1
+curl -s https://app.example.com/assets/index-XXXX.js | grep -c 'CONLUZ_API_URL'   # expect 0
+```
+
+### The API must accept this origin
+
+The web client and the API are different origins. `CONLUZ_ALLOWED_ORIGINS` on the backend has to list
+this application's origin — `https://app.example.com`, or a pattern such as `https://*.example.com` —
+or the browser blocks every call and the login button does nothing, with no visible error. See the
+`conluz` repository, `docs/ops/deployment/README.md` §6.1.
+
 ### Using Docker Compose
 
 Prerequisites: Docker and Docker Compose must be installed on your system.
-
-Run the application using Docker Compose:
 
 ```bash
 cd docker
 docker compose up -d
 ```
 
-The application will be available at `http://localhost:3001`
+The application will be available at `http://localhost:3001` and will call the API at
+`http://localhost:8443`, the value in `docker/docker-compose.yaml`. Copy `docker/.env.example` to
+`docker/.env` and adjust it there instead of editing the compose file.
 
 ### Building Local Docker Image
 
@@ -187,20 +214,47 @@ The version is also baked into the app (shown at the bottom of the side menu) an
 
 To bump the minor or major version, push a tag manually on `main` (e.g. `git tag 1.1.0 && git push origin 1.1.0`); this publishes `1.1.0`, and the next merge continues from it (`1.1.1`).
 
-To use the pre-built image:
+The image is public: no registry login is needed to pull it, and pinning an exact version is what a
+deployment should do.
 
-1. **Login to GitHub Container Registry** (if the image is private):
-```bash
-echo $GITHUB_TOKEN | docker login ghcr.io -u $GITHUB_USERNAME --password-stdin
-```
-- `GITHUB_TOKEN`: A [personal access token](https://github.com/settings/tokens) with `read:packages` scope
-- `GITHUB_USERNAME`: Your GitHub username
+### Running it behind a reverse proxy
 
-2. **Pull and run the image**:
-```bash
-docker compose pull
-docker compose up -d
+In a deployment the container is not published to the internet: it listens on `127.0.0.1:<port>` and a
+proxy terminates TLS in front of it. The container serves port 80, and the SPA fallback
+(`try_files … /index.html`) is already in `docker/nginx.conf`, so no change is needed there.
+
+```yaml
+  conluzweb:
+    image: ghcr.io/lucoenergia/conluz-web:1.0.139   # pin an exact release
+    container_name: conluz-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8846:80"
+    environment:
+      # Replaced in the served files on every container start.
+      CONLUZ_API_URL: https://api.example.com
 ```
+
+With Caddy:
+
+```caddyfile
+app.example.com {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+	}
+	# Vite puts a content hash in every file name under /assets/.
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+	reverse_proxy 127.0.0.1:8846
+}
+```
+
+Verify the deployment with a real login, not only an HTTP 200: a rendered login page whose button does
+nothing is the usual symptom of an origin the API does not accept.
 
 ## 🔄 API Client Generation
 
